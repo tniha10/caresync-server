@@ -1,24 +1,32 @@
-// Kept in one place so the frontend and backend can use the same slot list.
-const TIME_SLOTS = [
-  "09:00 AM",
-  "10:00 AM",
-  "11:00 AM",
-  "12:00 PM",
-  "01:00 PM",
-  "02:00 PM",
-  "03:00 PM",
-  "04:00 PM",
-  "05:00 PM",
+const DEPARTMENTS = [
+  "Cardiology",
+  "Neurology",
+  "Pediatrics",
+  "Dermatology",
+  "Orthopedics",
+  "General Medicine",
 ];
 
-const CATEGORIES = [
-  "Haircut & Styling",
-  "Hair Coloring",
-  "Hair Treatment",
-  "Facial & Skincare",
-  "Makeup",
-  "Manicure & Pedicure",
-  "Spa & Massage",
-];
+const ROLES = ["user", "operator", "admin"];
+const CONSULTATION_MODES = ["In-Person", "Online"];
+const APPOINTMENT_STATUSES = ["pending", "confirmed", "in-progress", "completed", "cancelled"];
+const PAYMENT_STATUSES = ["unpaid", "pending", "paid", "failed", "refunded"];
+const VERIFICATION_STATUSES = ["pending", "approved", "rejected"];
 
-module.exports = { TIME_SLOTS, CATEGORIES };
+const DEFAULT_PAGE_SIZE = 9;
+const MAX_PAGE_SIZE = 50;
+const MAX_ADVANCE_DAYS = 90;
+const CURRENCY = (process.env.CURRENCY || "usd").toLowerCase();
+
+module.exports = {
+  DEPARTMENTS,
+  ROLES,
+  CONSULTATION_MODES,
+  APPOINTMENT_STATUSES,
+  PAYMENT_STATUSES,
+  VERIFICATION_STATUSES,
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  MAX_ADVANCE_DAYS,
+  CURRENCY,
+};
