@@ -45,7 +45,7 @@ src/
   utils/                # constants, http helpers, time helpers, serializers
 scripts/
   create-admin.js       # Secure first-admin bootstrap (ADMIN_SETUP_KEY required)
-  seed-doctors.js       # Seeds clearly labelled sample doctors and operator accounts
+  seed-doctors.js       # Seeds clearly labelled sample doctor profiles (no login accounts)
 tests/
   api.test.js           # 9 automated API contract tests for the four challenges
 ```
@@ -162,6 +162,6 @@ User IDs are stored as string UUIDs to match Better Auth's `generateId` configur
 
 ## Notes
 
-- Sample doctors seeded by `npm run seed` have `isSample: true` and sample login credentials documented in the root README; replace them before any real clinical use.
+- Sample doctors seeded by `npm run seed` have `isSample: true`, `SAMPLE-BMDC-*` license numbers and no linked operator login accounts. Register an operator account and submit a doctor application to manage real profiles; remove seeded samples before any real clinical use.
 - The server does not serve static frontend files; the client's `NEXT_PUBLIC_API_URL` points here.
 - Keep secrets in the hosting provider, never in source control.
