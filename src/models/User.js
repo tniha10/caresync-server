@@ -1,19 +1,19 @@
 const mongoose = require("mongoose");
 
-// Better Auth owns this collection. This model is read-only except for the
-// small profile fields and the admin block/unblock action.
+// Shared with Better Auth on the client (`users` collection). Better Auth writes
+// string UUIDs and additional session/account fields, hence strict: false.
 const userSchema = new mongoose.Schema(
   {
-    // Better Auth generates string IDs by default.
     _id: { type: String },
-    name: String,
-    email: String,
-    image: String,
-    phone: String,
-    role: { type: String, enum: ["customer", "admin"], default: "customer" },
+    name: { type: String, trim: true },
+    email: { type: String, trim: true, lowercase: true },
+    image: { type: String },
+    phone: { type: String, default: "" },
+    bio: { type: String, default: "" },
+    role: { type: String, enum: ["user", "operator", "admin"], default: "user" },
     isBlocked: { type: Boolean, default: false },
   },
-  { collection: "users", strict: false, versionKey: false }
+  { collection: "users", versionKey: false, strict: false }
 );
 
-module.exports = mongoose.model("User", userSchema);
+module.exports = mongoose.models.User || mongoose.model("User", userSchema);
