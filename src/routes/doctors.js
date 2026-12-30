@@ -207,6 +207,9 @@ publicRouter.get(
   verifyToken,
   requireRole("operator"),
   asyncHandler(async (req, res) => {
+    if (!req.doctor) {
+      return sendError(res, 404, "No doctor application found for this account.");
+    }
     return res.json({ doctor: publicDoctor(req.doctor) });
   })
 );
