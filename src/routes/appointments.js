@@ -1,272 +1,418 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const Appointment = require("../models/Appointment");
-const Service = require("../models/Service");
+const Slot = require("../models/Slot");
+const Doctor = require("../models/Doctor");
 const User = require("../models/User");
-const { verifyToken, requireRole } = require("../middleware/auth");
-const { asyncHandler, sendError } = require("../utils/http");
-const { TIME_SLOTS } = require("../utils/constants");
+const Transaction = require("../models/Transaction");
+const { verifyToken, requireRole, requireDoctorProfile } = require("../middleware/auth");
+const { CURRENCY } = require("../utils/constants");
+const {
+  sendError,
+  asyncHandler,
+  isValidObjectId,
+  isDuplicateKeyError,
+  nonEmptyString,
+} = require("../utils/http");
+const { isValidDateString, utcToday, formatTime12h } = require("../utils/time");
 
-const customerRouter = express.Router();
+const patientRouter = express.Router();
+const operatorRouter = express.Router();
 const adminRouter = express.Router();
 
-customerRouter.use(verifyToken, requireRole("customer"));
-adminRouter.use(verifyToken, requireRole("admin"));
-
-// The salon is in Dhaka, but the hosting server may use another time zone.
-function salonNow() {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Dhaka",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date());
-  const get = (type) => parts.find((part) => part.type === type).value;
-
-  return {
-    date: `${get("year")}-${get("month")}-${get("day")}`,
-    minutes: Number(get("hour")) * 60 + Number(get("minute")),
-  };
+async function refreshDoctorRating(doctorId) {
+  const [result] = await Appointment.aggregate([
+    { $match: { doctorId: new mongoose.Types.ObjectId(String(doctorId)), rating: { $ne: null } } },
+    { $group: { _id: "$doctorId", averageRating: { $avg: "$rating" }, ratingCount: { $sum: 1 } } },
+    { $project: { _id: 0, averageRating: { $round: ["$averageRating", 2] }, ratingCount: 1 } },
+  ]);
+  await Doctor.findByIdAndUpdate(doctorId, {
+    $set: {
+      ratingAverage: result ? result.averageRating : 0,
+      ratingCount: result ? result.ratingCount : 0,
+    },
+  });
 }
 
-function slotMinutes(slot) {
-  const [time, period] = slot.split(" ");
-  const [hour, minute] = time.split(":").map(Number);
-  return ((hour % 12) + (period === "PM" ? 12 : 0)) * 60 + minute;
+async function releaseSlot(appointment) {
+  const filter = appointment.slotId
+    ? { _id: appointment.slotId }
+    : { appointmentId: appointment._id };
+  await Slot.updateOne(filter, {
+    $set: { status: "available", patientId: null, appointmentId: null },
+  });
 }
 
-function validDate(date) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+async function hydratePatientAppointments(appointments) {
+  const doctorIds = [...new Set(appointments.map((a) => String(a.doctorId)))];
+  const doctors = await Doctor.find({ _id: { $in: doctorIds } }).lean();
+  const doctorMap = new Map(doctors.map((d) => [String(d._id), d]));
 
-  const [year, month, day] = date.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-
-  return (
-    parsed.getUTCFullYear() === year &&
-    parsed.getUTCMonth() === month - 1 &&
-    parsed.getUTCDate() === day
-  );
+  return appointments.map((appointment) => {
+    const doctor = doctorMap.get(String(appointment.doctorId));
+    return {
+      id: String(appointment._id),
+      doctorId: String(appointment.doctorId),
+      doctorName: doctor?.name || "CareSync Specialist",
+      doctorDepartment: doctor?.department || "",
+      doctorImage: doctor?.image || "",
+      clinicName: doctor?.clinicName || "",
+      date: appointment.date,
+      startTime: appointment.startTime,
+      endTime: appointment.endTime,
+      startTimeLabel: formatTime12h(appointment.startTime),
+      endTimeLabel: formatTime12h(appointment.endTime),
+      mode: appointment.mode,
+      fee: appointment.fee,
+      currency: appointment.currency,
+      symptoms: appointment.symptoms || "",
+      status: appointment.status,
+      paymentStatus: appointment.paymentStatus,
+      bookingReference: appointment.bookingReference || "",
+      attendance: appointment.attendance || "not-marked",
+      prescription: appointment.prescription || "",
+      consultationNotesUrl: appointment.consultationNotesUrl || "",
+      rating: appointment.rating ?? null,
+      feedback: appointment.feedback || "",
+      cancellationReason: appointment.cancellationReason || "",
+      createdAt: appointment.createdAt,
+    };
+  });
 }
 
-function checkId(req, res, next) {
-  if (!mongoose.isValidObjectId(req.params.id)) {
-    return sendError(res, 400, "This is not a valid appointment ID.");
-  }
-  return next();
+async function hydrateOperatorAppointments(appointments) {
+  const patientIds = [...new Set(appointments.map((a) => a.patientId))];
+  const users = await User.find({ _id: { $in: patientIds } }).lean();
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+  return appointments.map((appointment) => {
+    const patient = userMap.get(String(appointment.patientId));
+    return {
+      id: String(appointment._id),
+      patientId: appointment.patientId,
+      patientName: patient?.name || "Patient",
+      patientEmail: patient?.email || "",
+      patientPhone: patient?.phone || "",
+      patientImage: patient?.image || "",
+      date: appointment.date,
+      startTime: appointment.startTime,
+      endTime: appointment.endTime,
+      startTimeLabel: formatTime12h(appointment.startTime),
+      endTimeLabel: formatTime12h(appointment.endTime),
+      mode: appointment.mode,
+      fee: appointment.fee,
+      currency: appointment.currency,
+      symptoms: appointment.symptoms || "",
+      medicalHistory: appointment.medicalHistory || "",
+      status: appointment.status,
+      paymentStatus: appointment.paymentStatus,
+      bookingReference: appointment.bookingReference || "",
+      attendance: appointment.attendance || "not-marked",
+      prescription: appointment.prescription || "",
+      consultationNotesUrl: appointment.consultationNotesUrl || "",
+      rating: appointment.rating ?? null,
+      feedback: appointment.feedback || "",
+      createdAt: appointment.createdAt,
+    };
+  });
 }
 
-async function activeSlotTaken(appointmentDate, timeSlot, excludeId) {
-  const query = {
-    appointmentDate,
-    timeSlot,
-    status: { $in: ["pending", "confirmed"] },
-  };
+patientRouter.use(verifyToken, requireRole("user"));
 
-  if (excludeId) {
-    query._id = { $ne: excludeId };
-  }
-
-  return Appointment.findOne(query).lean();
-}
-
-async function withService(appointment) {
-  const service = await Service.findById(appointment.serviceId).lean();
-
-  return {
-    id: String(appointment._id),
-    serviceId: appointment.serviceId,
-    customerId: appointment.customerId,
-    appointmentDate: appointment.appointmentDate,
-    timeSlot: appointment.timeSlot,
-    message: appointment.message,
-    servicePrice: appointment.servicePrice,
-    paymentStatus: appointment.paymentStatus,
-    status: appointment.status,
-    createdAt: appointment.createdAt,
-    service: service
-      ? {
-          id: String(service._id),
-          serviceName: service.serviceName,
-          category: service.category,
-          image: service.image,
-          duration: service.duration,
-        }
-      : null,
-  };
-}
-
-async function withCustomer(appointment) {
-  const data = await withService(appointment);
-  const customer = await User.findById(appointment.customerId).lean();
-
-  data.customer = customer
-    ? { name: customer.name, email: customer.email, image: customer.image }
-    : null;
-
-  return data;
-}
-
-customerRouter.post(
+// Challenge 2: atomic slot reservation + status check + DB unique partial index.
+patientRouter.post(
   "/",
   asyncHandler(async (req, res) => {
-    const { serviceId, appointmentDate, timeSlot, message } = req.body;
+    const { slotId, symptoms, medicalHistory } = req.body;
 
-    if (!mongoose.isValidObjectId(serviceId)) {
-      return sendError(res, 400, "This is not a valid service ID.");
+    if (!isValidObjectId(slotId)) {
+      return sendError(res, 400, "A valid consultation slot is required.");
+    }
+    if (symptoms !== undefined && !nonEmptyString(String(symptoms), 2000) && symptoms !== "") {
+      return sendError(res, 400, "Symptoms must be under 2000 characters.");
+    }
+    if (medicalHistory !== undefined && typeof medicalHistory !== "string") {
+      return sendError(res, 400, "medicalHistory must be a string.");
     }
 
-    const now = salonNow();
-    if (!validDate(appointmentDate) || appointmentDate < now.date) {
-      return sendError(res, 400, "Please choose a valid future appointment date.");
-    }
+    // Step 1: atomically claim an available slot. Only one concurrent request can win.
+    const slot = await Slot.findOneAndUpdate(
+      { _id: slotId, status: "available" },
+      { $set: { status: "reserved", patientId: req.user.id } },
+      { new: true }
+    );
 
-    if (!TIME_SLOTS.includes(timeSlot)) {
-      return sendError(res, 400, "Please choose a time slot from the list.");
+    if (!slot) {
+      return sendError(res, 409, "This consultation slot is already booked or unavailable.");
     }
-
-    if (appointmentDate === now.date && slotMinutes(timeSlot) <= now.minutes) {
-      return sendError(res, 400, "This time slot has already passed. Please choose another.");
-    }
-
-    const service = await Service.findById(serviceId).lean();
-    if (!service) return sendError(res, 404, "Service not found.");
-    if (service.status !== "active") {
-      return sendError(res, 400, "This service is not available for booking.");
-    }
-
-    if (await activeSlotTaken(appointmentDate, timeSlot)) {
-      return sendError(res, 409, "That date and time slot is already booked. Please choose another one.");
-    }
-
-    let appointment;
 
     try {
-      appointment = await Appointment.create({
-        serviceId: String(service._id),
-        customerId: req.user.id,
-        appointmentDate,
-        timeSlot,
-        message: message || "",
-        servicePrice: service.price,
+      const doctor = await Doctor.findOne({
+        _id: slot.doctorId,
+        verificationStatus: "approved",
+        isSuspended: false,
+      }).lean();
+      if (!doctor) {
+        await releaseSlot({ slotId: slot._id });
+        return sendError(res, 404, "This specialist is no longer accepting bookings.");
+      }
+      if (slot.date < utcToday() || !isValidDateString(slot.date)) {
+        await releaseSlot({ slotId: slot._id });
+        return sendError(res, 400, "This slot is in the past.");
+      }
+
+      // Step 2: verify no active appointment already occupies the doctor's slot.
+      const occupied = await Appointment.findOne({
+        doctorId: slot.doctorId,
+        date: slot.date,
+        startTime: slot.startTime,
+        status: { $ne: "cancelled" },
+      }).lean();
+      if (occupied) {
+        await releaseSlot({ slotId: slot._id });
+        return sendError(res, 409, "This consultation slot has already been booked.");
+      }
+
+      const appointment = await Appointment.create({
+        patientId: req.user.id,
+        doctorId: slot.doctorId,
+        slotId: slot._id,
+        date: slot.date,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        mode: slot.mode,
+        fee: slot.fee,
+        currency: CURRENCY,
+        symptoms: typeof symptoms === "string" ? symptoms.trim().slice(0, 2000) : "",
+        medicalHistory: typeof medicalHistory === "string" ? medicalHistory.trim().slice(0, 2000) : "",
         status: "pending",
         paymentStatus: "unpaid",
       });
+
+      slot.appointmentId = appointment._id;
+      await slot.save();
+
+      const [hydrated] = await hydratePatientAppointments([appointment.toObject()]);
+      return res.status(201).json({ appointment: hydrated });
     } catch (error) {
-      if (error.code === 11000) {
-        return sendError(res, 409, "That date and time slot is already booked. Please choose another one.");
+      await releaseSlot({ slotId: slot._id });
+      if (isDuplicateKeyError(error)) {
+        return sendError(res, 409, "This consultation slot has already been booked.");
       }
       throw error;
     }
-
-    res.status(201).json({ appointment: await withService(appointment) });
   })
 );
 
-customerRouter.get(
+patientRouter.get(
   "/me",
   asyncHandler(async (req, res) => {
-    const appointments = await Appointment.find({ customerId: req.user.id })
+    const appointments = await Appointment.find({ patientId: req.user.id })
       .sort({ createdAt: -1 })
+      .limit(200)
       .lean();
-
-    res.json({ appointments: await Promise.all(appointments.map(withService)) });
+    return res.json({ appointments: await hydratePatientAppointments(appointments) });
   })
 );
 
-customerRouter.get(
+patientRouter.get(
   "/me/:id",
-  checkId,
   asyncHandler(async (req, res) => {
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
     const appointment = await Appointment.findOne({
       _id: req.params.id,
-      customerId: req.user.id,
+      patientId: req.user.id,
     }).lean();
-
     if (!appointment) return sendError(res, 404, "Appointment not found.");
-
-    res.json({ appointment: await withService(appointment) });
+    const [hydrated] = await hydratePatientAppointments([appointment]);
+    return res.json({ appointment: hydrated });
   })
 );
 
-customerRouter.patch(
+patientRouter.patch(
   "/me/:id/cancel",
-  checkId,
   asyncHandler(async (req, res) => {
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
     const appointment = await Appointment.findOne({
       _id: req.params.id,
-      customerId: req.user.id,
+      patientId: req.user.id,
     });
-
     if (!appointment) return sendError(res, 404, "Appointment not found.");
     if (appointment.status !== "pending") {
-      return sendError(res, 400, "Only pending appointments can be cancelled.");
+      return sendError(res, 409, "Only pending appointments can be cancelled. Contact support for help.");
     }
 
     appointment.status = "cancelled";
+    appointment.cancellationReason =
+      typeof req.body.reason === "string" ? req.body.reason.trim().slice(0, 500) : "Cancelled by patient";
     await appointment.save();
+    await releaseSlot(appointment);
+    await Transaction.updateMany(
+      { appointmentId: appointment._id, status: "pending" },
+      { $set: { status: "cancelled" } }
+    );
 
-    res.json({ appointment: await withService(appointment) });
+    const [hydrated] = await hydratePatientAppointments([appointment.toObject()]);
+    return res.json({ appointment: hydrated });
   })
 );
 
-adminRouter.get(
+patientRouter.patch(
+  "/me/:id/rating",
+  asyncHandler(async (req, res) => {
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
+    const rating = Number(req.body.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return sendError(res, 400, "Rating must be an integer from 1 to 5.");
+    }
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      patientId: req.user.id,
+      status: "completed",
+    });
+    if (!appointment) return sendError(res, 404, "Completed appointment not found.");
+
+    appointment.rating = rating;
+    appointment.feedback = typeof req.body.feedback === "string" ? req.body.feedback.trim().slice(0, 2000) : "";
+    await appointment.save();
+    await refreshDoctorRating(appointment.doctorId);
+
+    return res.json({ message: "Thank you for your feedback." });
+  })
+);
+
+// ---------- Operator endpoints ----------
+operatorRouter.use(verifyToken, requireRole("operator"), requireDoctorProfile);
+
+operatorRouter.get(
   "/",
-  asyncHandler(async (_, res) => {
-    const appointments = await Appointment.find().sort({ createdAt: -1 }).lean();
-    res.json({ appointments: await Promise.all(appointments.map(withCustomer)) });
+  asyncHandler(async (req, res) => {
+    const query = { doctorId: req.doctor._id };
+    if (["pending", "confirmed", "in-progress", "completed", "cancelled"].includes(req.query.status)) {
+      query.status = req.query.status;
+    }
+    const appointments = await Appointment.find(query).sort({ date: -1, startTime: 1 }).limit(300).lean();
+    return res.json({ appointments: await hydrateOperatorAppointments(appointments) });
   })
 );
 
-adminRouter.get(
-  "/:id",
-  checkId,
+operatorRouter.patch(
+  "/:id/attendance",
   asyncHandler(async (req, res) => {
-    const appointment = await Appointment.findById(req.params.id).lean();
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
+    if (!["present", "absent", "not-marked"].includes(req.body.attendance)) {
+      return sendError(res, 400, "attendance must be present, absent, or not-marked.");
+    }
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      doctorId: req.doctor._id,
+      status: { $ne: "cancelled" },
+    });
     if (!appointment) return sendError(res, 404, "Appointment not found.");
 
-    res.json({ appointment: await withCustomer(appointment) });
+    appointment.attendance = req.body.attendance;
+    await appointment.save();
+    const [hydrated] = await hydrateOperatorAppointments([appointment.toObject()]);
+    return res.json({ appointment: hydrated });
   })
 );
 
-adminRouter.patch(
-  "/:id/confirm",
-  checkId,
+operatorRouter.patch(
+  "/:id/status",
   asyncHandler(async (req, res) => {
-    const appointment = await Appointment.findById(req.params.id);
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
+    const nextStatus = req.body.status;
+    const allowedTransitions = {
+      pending: ["in-progress", "cancelled"],
+      confirmed: ["in-progress", "cancelled"],
+      "in-progress": ["completed"],
+    };
+
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      doctorId: req.doctor._id,
+    });
     if (!appointment) return sendError(res, 404, "Appointment not found.");
-    if (appointment.status !== "pending") {
-      return sendError(res, 400, "Only pending appointments can be confirmed.");
+    if (!allowedTransitions[appointment.status]?.includes(nextStatus)) {
+      return sendError(res, 409, `Cannot move appointment from ${appointment.status} to ${nextStatus}.`);
     }
 
-    if (await activeSlotTaken(appointment.appointmentDate, appointment.timeSlot, appointment._id)) {
-      return sendError(res, 409, "Another active appointment already uses this time slot.");
-    }
-
-    appointment.status = "confirmed";
+    appointment.status = nextStatus;
+    if (nextStatus === "cancelled") await releaseSlot(appointment);
     await appointment.save();
 
-    res.json({ appointment: await withCustomer(appointment) });
+    const [hydrated] = await hydrateOperatorAppointments([appointment.toObject()]);
+    return res.json({ appointment: hydrated });
   })
 );
 
-adminRouter.patch(
-  "/:id/cancel",
-  checkId,
+operatorRouter.patch(
+  "/:id/prescription",
   asyncHandler(async (req, res) => {
-    const appointment = await Appointment.findById(req.params.id);
-    if (!appointment) return sendError(res, 404, "Appointment not found.");
-    if (!["pending", "confirmed"].includes(appointment.status)) {
-      return sendError(res, 400, "This appointment cannot be cancelled.");
+    if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid appointment ID.");
+    const { prescription, consultationNotesUrl } = req.body;
+    if (typeof prescription !== "string" || prescription.trim().length > 5000) {
+      return sendError(res, 400, "prescription must be a string under 5000 characters.");
+    }
+    if (
+      consultationNotesUrl !== undefined &&
+      consultationNotesUrl !== "" &&
+      (typeof consultationNotesUrl !== "string" || !/^https?:\/\/[^\s]+$/i.test(consultationNotesUrl))
+    ) {
+      return sendError(res, 400, "consultationNotesUrl must be a valid http(s) URL.");
     }
 
-    appointment.status = "cancelled";
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      doctorId: req.doctor._id,
+      status: { $ne: "cancelled" },
+    });
+    if (!appointment) return sendError(res, 404, "Appointment not found.");
+
+    appointment.prescription = prescription.trim();
+    if (consultationNotesUrl !== undefined) {
+      appointment.consultationNotesUrl = consultationNotesUrl;
+    }
     await appointment.save();
 
-    res.json({ appointment: await withCustomer(appointment) });
+    const [hydrated] = await hydrateOperatorAppointments([appointment.toObject()]);
+    return res.json({ appointment: hydrated });
   })
 );
 
-module.exports = { customerRouter, adminRouter };
+// ---------- Admin endpoints ----------
+adminRouter.use(verifyToken, requireRole("admin"));
+
+adminRouter.get("/", asyncHandler(async (_, res) => {
+  const appointments = await Appointment.find().sort({ createdAt: -1 }).limit(300).lean();
+  const patientIds = [...new Set(appointments.map((a) => a.patientId))];
+  const doctorIds = [...new Set(appointments.map((a) => String(a.doctorId)))];
+  const [users, doctors] = await Promise.all([
+    User.find({ _id: { $in: patientIds } }).lean(),
+    Doctor.find({ _id: { $in: doctorIds } }).lean(),
+  ]);
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const doctorMap = new Map(doctors.map((d) => [String(d._id), d]));
+
+  return res.json({
+    appointments: appointments.map((a) => ({
+      id: String(a._id),
+      patientId: a.patientId,
+      patientName: userMap.get(String(a.patientId))?.name || "Patient",
+      patientEmail: userMap.get(String(a.patientId))?.email || "",
+      doctorId: String(a.doctorId),
+      doctorName: doctorMap.get(String(a.doctorId))?.name || "Specialist",
+      date: a.date,
+      startTime: a.startTime,
+      startTimeLabel: formatTime12h(a.startTime),
+      mode: a.mode,
+      fee: a.fee,
+      status: a.status,
+      paymentStatus: a.paymentStatus,
+      bookingReference: a.bookingReference || "",
+      createdAt: a.createdAt,
+    })),
+  });
+}));
+
+module.exports = { patientRouter, operatorRouter, adminRouter, releaseSlot, refreshDoctorRating };
