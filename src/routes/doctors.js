@@ -23,7 +23,7 @@ const publicRouter = express.Router();
 const adminRouter = express.Router();
 const departmentsRouter = express.Router();
 
-const SAFE_URL = /^https?:\/\/[^\s]+$/i;
+const SAFE_URL = /^https:\/\/[^\s]+$/i;
 const STORED_DOCUMENT_URL = /^\/api\/uploads\/documents\/[a-f0-9]{32}\.(?:pdf|png|jpg|webp)$/i;
 
 function isAllowedDocumentReference(value) {
