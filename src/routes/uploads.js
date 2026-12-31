@@ -1,79 +1,180 @@
-const express = require("express");
-const { verifyToken } = require("../middleware/auth");
+﻿const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const { verifyToken, requireRole } = require("../middleware/auth");
 const { asyncHandler, sendError } = require("../utils/http");
+const {
+  parseDocumentDataUrl,
+  saveDocument,
+  resolveDocumentPath,
+  publicDocumentUrl,
+  safeDocumentName,
+} = require("../utils/documentStorage");
 
 const router = express.Router();
 router.use(verifyToken);
+
+const IMAGE_TYPES = {
+  png: { mime: "image/png" },
+  jpeg: { mime: "image/jpeg" },
+  jpg: { mime: "image/jpeg" },
+  webp: { mime: "image/webp" },
+  gif: { mime: "image/gif" },
+};
+
+function sniffImage(bytes) {
+  const isPng =
+    bytes.length >= 8 &&
+    bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isGif = bytes.length >= 3 && bytes.subarray(0, 3).toString("ascii") === "GIF";
+  const isWebp =
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP";
+  return isPng || isJpeg || isGif || isWebp;
+}
+
+async function uploadImageToImgbb({ dataUrl, maxBytes, apiKey }) {
+  const match =
+    typeof dataUrl === "string"
+      ? dataUrl.match(/^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/)
+      : null;
+
+  if (!match) {
+    return { error: "Please choose a PNG, JPEG, WebP or GIF image." };
+  }
+
+  const base64 = match[2].replace(/\s/g, "");
+  const bytes = Buffer.from(base64, "base64");
+
+  if (bytes.length === 0) return { error: "The image file is empty." };
+  if (bytes.length > maxBytes) {
+    return { error: `Image must be smaller than ${Math.round(maxBytes / (1024 * 1024))} MB.` };
+  }
+  if (!sniffImage(bytes)) return { error: "The uploaded file is not a valid image." };
+
+  const form = new URLSearchParams();
+  form.append("key", apiKey);
+  form.append("image", base64);
+
+  let response;
+  try {
+    response = await fetch("https://api.imgbb.com/1/upload", {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    return { error: "Image upload service is unavailable. Please try again.", status: 502 };
+  }
+
+  if (!response.ok) {
+    return { error: "Image upload failed. Please try another image.", status: 502 };
+  }
+
+  const result = await response.json().catch(() => ({}));
+  if (!result.success || typeof result.data?.url !== "string") {
+    return { error: "Image upload failed. Please try another image.", status: 400 };
+  }
+
+  return { url: result.data.url };
+}
 
 // The ImgBB key stays on the server. The browser sends a base64 image only.
 router.post(
   "/image",
   asyncHandler(async (req, res) => {
     const apiKey = process.env.IMGBB_API_KEY;
-
     if (!apiKey) {
       return sendError(res, 503, "Image upload is not configured. Please set IMGBB_API_KEY.");
     }
 
-    const { image } = req.body;
+    const result = await uploadImageToImgbb({
+      dataUrl: req.body?.image,
+      maxBytes: 4 * 1024 * 1024,
+      apiKey,
+    });
+    if (result.error) return sendError(res, result.status || 400, result.error);
+    return res.json({ url: result.url });
+  })
+);
 
-    const match =
-      typeof image === "string"
-        ? image.match(/^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/)
-        : null;
-
-    if (!match) {
-      return sendError(res, 400, "Please choose a PNG, JPEG, WebP or GIF image.");
+// Secure document upload for doctor verification materials (PDF or image scan).
+// Files are stored on the server outside any public static directory and are
+// served only via the authenticated document endpoint below.
+router.post(
+  "/document",
+  requireRole("operator", "admin"),
+  asyncHandler(async (req, res) => {
+    const dataUrl = req.body?.document;
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) {
+      return sendError(
+        res,
+        400,
+        "Please upload a PDF, PNG, JPG, or WebP document."
+      );
     }
 
-    const base64 = match[2].replace(/\s/g, "");
-    const bytes = Buffer.from(base64, "base64");
+    const parsed = parseDocumentDataUrl(dataUrl);
+    if (parsed.error) return sendError(res, 400, parsed.error);
 
-    if (bytes.length === 0) {
-      return sendError(res, 400, "The image file is empty.");
-    }
+    // Optional original filename is sanitized and stored only as metadata in the response.
+    const requestedName = typeof req.body?.filename === "string" ? req.body.filename : "";
+    const safeBaseName = requestedName
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .slice(0, 120) || `document.${parsed.ext}`;
 
-    if (bytes.length > 4 * 1024 * 1024) {
-      return sendError(res, 400, "Image must be smaller than 4 MB.");
-    }
-
-    // Verify actual image magic bytes, not just the declared MIME prefix.
-    const isPng = bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    const isGif = bytes.subarray(0, 3).toString("ascii") === "GIF";
-    const isWebp =
-      bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
-      bytes.subarray(8, 12).toString("ascii") === "WEBP";
-    if (!isPng && !isJpeg && !isGif && !isWebp) {
-      return sendError(res, 400, "The uploaded file is not a valid image.");
-    }
-
-    const form = new URLSearchParams();
-    form.append("key", apiKey);
-    form.append("image", base64 || "");
-
-    let response;
+    let stored;
     try {
-      response = await fetch("https://api.imgbb.com/1/upload", {
-        method: "POST",
-        body: form,
-        signal: AbortSignal.timeout(10000),
-      });
-    } catch {
-      return sendError(res, 502, "Image upload service is unavailable. Please try again.");
+      stored = saveDocument(parsed.bytes, parsed.ext);
+    } catch (error) {
+      console.error("Document storage failed:", error.message);
+      return sendError(res, 500, "Unable to store the document. Please try again.");
     }
 
-    if (!response.ok) {
-      return sendError(res, 502, "Image upload failed. Please try another image.");
-    }
+    return res.status(201).json({
+      url: publicDocumentUrl(stored.name),
+      kind: parsed.kind === "pdf" ? "pdf" : "image",
+      name: safeBaseName,
+      size: parsed.bytes.length,
+    });
+  })
+);
 
-    const result = await response.json().catch(() => ({}));
+// Authenticated, private document access. No public static serving.
+// Restricted to admin/operator roles so verification documents are never public.
+router.get(
+  "/documents/:name",
+  requireRole("admin", "operator"),
+  asyncHandler(async (req, res) => {
+    const name = safeDocumentName(req.params.name);
+    if (!name) return sendError(res, 400, "Invalid document reference.");
 
-    if (!result.success || typeof result.data?.url !== "string") {
-      return sendError(res, 400, "Image upload failed. Please try another image.");
-    }
+    const filePath = resolveDocumentPath(name);
+    if (!filePath) return sendError(res, 404, "Document not found.");
 
-    res.json({ url: result.data.url });
+    const ext = path.extname(name).toLowerCase();
+    const contentType =
+      ext === ".pdf"
+        ? "application/pdf"
+        : ext === ".png"
+          ? "image/png"
+          : ext === ".webp"
+            ? "image/webp"
+            : "image/jpeg";
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    // Inline display for PDFs/images; filename is generic to avoid leaking metadata.
+    res.setHeader("Content-Disposition", `inline; filename="${name}"`);
+
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", () => {
+      if (!res.headersSent) sendError(res, 404, "Document not found.");
+    });
+    return stream.pipe(res);
   })
 );
 

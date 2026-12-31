@@ -41,7 +41,21 @@ const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
   .map((url) => url.trim().replace(/\/+$/, ""));
 
 app.disable("x-powered-by");
-app.set("trust proxy", 1);
+
+// Trust proxy controls how Express derives req.ip from X-Forwarded-For.
+// Set TRUST_PROXY to a number (hop count), "true"/"false", or a subnet.
+// Default "1" suits a single reverse proxy (common in managed hosting).
+const trustProxyEnv = process.env.TRUST_PROXY;
+if (trustProxyEnv === undefined || trustProxyEnv === "") {
+  app.set("trust proxy", 1);
+} else if (trustProxyEnv === "false" || trustProxyEnv === "0") {
+  app.set("trust proxy", false);
+} else if (trustProxyEnv === "true") {
+  app.set("trust proxy", true);
+} else {
+  const asNumber = Number(trustProxyEnv);
+  app.set("trust proxy", Number.isFinite(asNumber) ? asNumber : trustProxyEnv);
+}
 
 app.use(
   cors({
@@ -79,7 +93,8 @@ app.post(
   handleWebhook
 );
 
-app.use(express.json({ limit: "5mb" }));
+// 8mb accommodates base64-encoded document uploads (validated to 5MB decoded on the server).
+app.use(express.json({ limit: "8mb" }));
 app.use(express.urlencoded({ extended: false, limit: "1mb" }));
 
 // Gateway callbacks (verified with the gateway's backend validation API).
