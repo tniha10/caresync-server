@@ -400,9 +400,15 @@ operatorRouter.patch(
     const appointment = await Appointment.findOne({
       _id: req.params.id,
       doctorId: req.doctor._id,
-      status: { $ne: "cancelled" },
     });
     if (!appointment) return sendError(res, 404, "Appointment not found.");
+    if (!["in-progress", "completed"].includes(appointment.status)) {
+      return sendError(
+        res,
+        409,
+        `Prescription and consultation notes cannot be updated while the appointment is ${appointment.status}.`
+      );
+    }
 
     appointment.prescription = prescription.trim();
     if (consultationNotesUrl !== undefined) {
