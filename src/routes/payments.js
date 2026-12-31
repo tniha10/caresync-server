@@ -508,27 +508,92 @@ callbackRouter.all("/sslcommerz/fail", asyncHandler((req, res) => handleSslComme
 callbackRouter.all("/sslcommerz/cancel", asyncHandler((req, res) => handleSslCommerzFailure(req, res, "cancelled")));
 
 async function refundStripePayment(appointment) {
+  // Idempotency guard: do not issue duplicate refunds.
+  if (appointment.paymentStatus === "refunded") {
+    const existingRefund = await Transaction.findOne({
+      appointmentId: appointment._id,
+      gateway: "stripe",
+      status: "refunded",
+    }).sort({ createdAt: -1 });
+    if (existingRefund) return existingRefund;
+  }
+
   const transaction = await Transaction.findOne({
     appointmentId: appointment._id,
     gateway: "stripe",
     status: "paid",
   }).sort({ createdAt: -1 });
   if (!transaction) {
+    // If a refund was already recorded, treat as idempotent success.
+    const refunded = await Transaction.findOne({
+      appointmentId: appointment._id,
+      gateway: "stripe",
+      status: "refunded",
+    }).sort({ createdAt: -1 });
+    if (refunded) {
+      if (appointment.paymentStatus !== "refunded") {
+        appointment.paymentStatus = "refunded";
+        await appointment.save();
+      }
+      return refunded;
+    }
     throw Object.assign(new Error("No paid Stripe transaction found for this appointment."), { status: 404 });
   }
+
   const stripe = getStripe();
   const session = transaction.gatewaySessionId
     ? await stripe.checkout.sessions.retrieve(transaction.gatewaySessionId)
     : null;
   const paymentIntent = session?.payment_intent || transaction.transactionId;
-  await stripe.refunds.create(
+  const refundParams =
     typeof paymentIntent === "string" && paymentIntent.startsWith("pi_")
       ? { payment_intent: paymentIntent }
-      : { charge: paymentIntent },
-    { idempotencyKey: `refund-${String(appointment._id)}` }
-  );
+      : { charge: paymentIntent };
+
+  let refund;
+  try {
+    refund = await stripe.refunds.create(refundParams, {
+      idempotencyKey: `refund-${String(appointment._id)}-${String(transaction._id)}`,
+    });
+  } catch (error) {
+    // If Stripe reports the charge is already refunded, reconcile local state.
+    const message = String(error?.message || "").toLowerCase();
+    if (message.includes("already been refunded") || message.includes("charge has already been refunded")) {
+      refund = { id: error?.raw?.charge || transaction.transactionId, status: "succeeded", alreadyRefunded: true };
+    } else {
+      throw Object.assign(
+        new Error(error?.message || "Stripe refund request failed."),
+        { status: error?.statusCode || 502 }
+      );
+    }
+  }
+
+  const refundStatus = String(refund?.status || "").toLowerCase();
+  if (!["succeeded", "pending"].includes(refundStatus)) {
+    throw Object.assign(
+      new Error(`Stripe refund was not confirmed (status: ${refundStatus || "unknown"}).`),
+      { status: 502 }
+    );
+  }
+
+  // Only mark refunded when Stripe confirms the refund object status.
+  if (refundStatus !== "succeeded") {
+    // Pending refunds are not marked as completed refunded state.
+    throw Object.assign(
+      new Error("Stripe refund is pending confirmation. Please retry or check Stripe dashboard before cancelling."),
+      { status: 409 }
+    );
+  }
+
   transaction.status = "refunded";
+  transaction.gatewayResponse = {
+    ...(transaction.gatewayResponse && typeof transaction.gatewayResponse === "object" ? transaction.gatewayResponse : {}),
+    refundId: refund.id || "",
+    refundStatus,
+    refundedAt: new Date().toISOString(),
+  };
   await transaction.save();
+
   appointment.paymentStatus = "refunded";
   await appointment.save();
   return transaction;
@@ -572,17 +637,48 @@ async function handleWebhook(req, res) {
     }
 
     if (appointment.status === "cancelled" && appointment.paymentStatus !== "paid") {
+      // Appointment was cancelled while checkout was in flight. Refund the captured payment.
       try {
-        await refundStripePayment(appointment);
+        const stripe = getStripe();
+        const refund = await stripe.refunds.create(
+          typeof session.payment_intent === "string" && session.payment_intent.startsWith("pi_")
+            ? { payment_intent: session.payment_intent }
+            : { charge: session.payment_intent },
+          { idempotencyKey: `refund-cancelled-checkout-${String(appointment._id)}` }
+        );
+        if (refund?.status !== "succeeded") {
+          throw new Error(`Stripe refund was not confirmed (status: ${refund?.status || "unknown"}).`);
+        }
+        await upsertPaidTransaction({
+          appointment,
+          gateway: "stripe",
+          bookingReference: session.metadata.bookingReference || buildBookingReference(appointment._id),
+          transactionId: session.payment_intent || session.id,
+          gatewaySessionId: session.id,
+          amount,
+          currency: session.currency || appointment.currency || CURRENCY,
+          gatewayResponse: { sessionId: session.id, reason: "Appointment cancelled during checkout", refundId: refund.id },
+        });
+        await Transaction.updateOne(
+          { gateway: "stripe", bookingReference: session.metadata.bookingReference || buildBookingReference(appointment._id) },
+          { $set: { status: "refunded" } }
+        );
+        appointment.paymentStatus = "refunded";
+        await appointment.save();
+      } catch (refundError) {
+        // Do not mark as refunded/paid. Keep a clear failure record for manual reconciliation.
+        console.error("[stripe] refund failed for cancelled checkout", refundError);
         await markTransactionUnsuccessful({
           appointment,
           gateway: "stripe",
           bookingReference: session.metadata.bookingReference || buildBookingReference(appointment._id),
           status: "failed",
-          gatewayResponse: { sessionId: session.id, reason: "Appointment cancelled during checkout" },
+          gatewayResponse: {
+            sessionId: session.id,
+            reason: "Appointment cancelled during checkout; automatic refund failed",
+            error: refundError?.message || String(refundError),
+          },
         });
-      } catch (refundError) {
-        console.error("[stripe] refund failed", refundError);
       }
       return res.json({ received: true });
     }

@@ -90,7 +90,6 @@ appointmentsRouter.patch("/:id/cancel", asyncHandler(async (req, res) => {
     typeof req.body.reason === "string" ? req.body.reason.trim().slice(0, 500) : "Cancelled by administrator";
   await appointment.save();
   await releaseSlot(appointment);
-  await Slot.updateOne({ appointmentId: appointment._id }, { $set: { status: "available" } });
   await Transaction.updateMany(
     { appointmentId: appointment._id, status: "pending" },
     { $set: { status: "cancelled" } }

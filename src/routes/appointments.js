@@ -238,13 +238,48 @@ patientRouter.patch(
       patientId: req.user.id,
     });
     if (!appointment) return sendError(res, 404, "Appointment not found.");
-    if (appointment.status !== "pending") {
-      return sendError(res, 409, "Only pending appointments can be cancelled. Contact support for help.");
+    if (["cancelled", "completed", "in-progress"].includes(appointment.status)) {
+      return sendError(res, 409, `A ${appointment.status} appointment cannot be cancelled.`);
+    }
+    if (!["pending", "confirmed"].includes(appointment.status)) {
+      return sendError(res, 409, "This appointment cannot be cancelled in its current state.");
+    }
+
+    // Paid appointments require a real refund outcome before we mark them refunded.
+    if (appointment.paymentStatus === "paid") {
+      const paidTransaction = await Transaction.findOne({
+        appointmentId: appointment._id,
+        status: "paid",
+      }).sort({ createdAt: -1 });
+
+      if (!paidTransaction) {
+        return sendError(res, 409, "Paid transaction record not found. Contact support for assistance.");
+      }
+
+      if (paidTransaction.gateway === "stripe") {
+        try {
+          const { refundStripePayment } = require("./payments");
+          await refundStripePayment(appointment);
+        } catch (error) {
+          return sendError(res, 409, error.message || "Unable to refund this payment automatically. Please contact support.");
+        }
+      } else if (paidTransaction.gateway === "sslcommerz") {
+        return sendError(
+          res,
+          409,
+          "Paid SSLCommerz appointments cannot be auto-refunded. Please contact CareSync support for a manual refund before cancellation."
+        );
+      } else {
+        return sendError(res, 409, "This paid appointment cannot be refunded automatically. Please contact support.");
+      }
     }
 
     appointment.status = "cancelled";
     appointment.cancellationReason =
       typeof req.body.reason === "string" ? req.body.reason.trim().slice(0, 500) : "Cancelled by patient";
+    if (appointment.paymentStatus === "unpaid" || appointment.paymentStatus === "pending") {
+      appointment.paymentStatus = appointment.paymentStatus === "pending" ? "failed" : "unpaid";
+    }
     await appointment.save();
     await releaseSlot(appointment);
     await Transaction.updateMany(
