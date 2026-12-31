@@ -2,9 +2,9 @@
 
 Express REST API for **CareSync**, a role-based telehealth and specialist care booking platform.
 
-- **Live website:** `PLACEHOLDER — add your Vercel deployment URL`
-- **Client repository:** `PLACEHOLDER — add your GitHub client repository URL`
-- **Server repository:** `PLACEHOLDER — add your GitHub server repository URL`
+- **Live website:** Pending (not deployed yet).
+- **Client repository:** Pending (no public repository URL provided).
+- **Server repository:** Pending (no public repository URL provided).
 
 ## Features
 
@@ -20,9 +20,9 @@ Express REST API for **CareSync**, a role-based telehealth and specialist care b
 - Operator attendance, status workflow (`pending`/`confirmed` → `in-progress` → `completed`) and prescription management
 - Admin user role management, account blocking, doctor suspension, appointment cancellation/refunds and support ticket triage
 - Stripe Checkout/webhook and SSLCommerz Sandbox integration selectable with `PAYMENT_GATEWAY`; appointments are confirmed only by backend verification
-- ImgBB image upload with the API key kept on the server and magic-byte verification
-- AI Health Assistant with general non-diagnostic guidance and verified specialist recommendations
-- Contact form with support ticket persistence
+- ImgBB image/document upload with the API key kept on the server and magic-byte validation (image scans for license/certificate documents)
+- AI Health Assistant (public/guest-accessible, optional auth) with general non-diagnostic guidance and verified specialist recommendations
+- Public contact/support ticket API with validation and rate limiting (guests and signed-in users)
 
 ## Tech stack
 
@@ -47,7 +47,7 @@ scripts/
   create-admin.js       # Secure first-admin bootstrap (ADMIN_SETUP_KEY required)
   seed-doctors.js       # Seeds clearly labelled sample doctor profiles (no login accounts)
 tests/
-  api.test.js           # 9 automated API contract tests for the four challenges
+  api.test.js           # 20 automated API contract tests for the four challenges
 ```
 
 ## Getting started
@@ -128,8 +128,9 @@ tests/
 | `POST` | `/api/payments/webhook` | Stripe | Signature-verified payment confirmation |
 | `ALL` | `/api/payments/sslcommerz/*` | Gateway | Backend-validated success/fail/cancel/IPN callbacks |
 | `POST` | `/api/uploads/image` | JWT | ImgBB image upload |
-| `POST` | `/api/ai/chat` | Public | Non-diagnostic guidance and specialist suggestions |
-| `POST/GET` | `/api/contact` | Public | Support ticket creation |
+| `POST` | `/api/uploads/document` | JWT | Validated license/certificate scan upload (ImgBB) |
+| `POST` | `/api/ai/chat` | Public (optional auth) | Non-diagnostic guidance and specialist suggestions |
+| `POST` | `/api/contact` | Public | Support ticket creation (rate-limited, validated) |
 | `GET/PATCH` | `/api/admin/contact` | Admin | Ticket triage |
 
 ## Authentication
@@ -165,3 +166,4 @@ User IDs are stored as string UUIDs to match Better Auth's `generateId` configur
 - Sample doctors seeded by `npm run seed` have `isSample: true`, `SAMPLE-BMDC-*` license numbers and no linked operator login accounts. Register an operator account and submit a doctor application to manage real profiles; remove seeded samples before any real clinical use.
 - The server does not serve static frontend files; the client's `NEXT_PUBLIC_API_URL` points here.
 - Keep secrets in the hosting provider, never in source control.
+
