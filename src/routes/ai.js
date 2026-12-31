@@ -1,8 +1,9 @@
 const express = require("express");
 const Doctor = require("../models/Doctor");
-const { verifyToken } = require("../middleware/auth");
+const { optionalVerifyToken } = require("../middleware/auth");
 const { DEPARTMENTS } = require("../utils/constants");
 const { sendError, asyncHandler, nonEmptyString } = require("../utils/http");
+const { createLimiter, enforceRateLimit } = require("../utils/rateLimit");
 
 const router = express.Router();
 
@@ -37,21 +38,11 @@ MANDATORY SAFETY RULES:
 Return ONLY valid JSON with keys:
 { "reply": string, "suggestedDepartments": string[], "recommendedDoctorIds": string[] }`;
 
-const rateLimit = new Map();
-const WINDOW_MS = 10 * 60 * 1000;
-const MAX_REQUESTS = 20;
-
-function checkRateLimit(key) {
-  const now = Date.now();
-  const entry = rateLimit.get(key) || { count: 0, start: now };
-  if (now - entry.start > WINDOW_MS) {
-    entry.count = 0;
-    entry.start = now;
-  }
-  entry.count += 1;
-  rateLimit.set(key, entry);
-  return entry.count <= MAX_REQUESTS;
-}
+const aiLimiter = createLimiter({
+  name: "ai",
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+});
 
 function providerConfig() {
   if (process.env.GEMINI_API_KEY) {
@@ -156,7 +147,7 @@ router.get("/status", (_, res) => {
 
 router.post(
   "/chat",
-  verifyToken,
+  optionalVerifyToken,
   asyncHandler(async (req, res) => {
     const config = providerConfig();
     if (!config) {
@@ -173,7 +164,8 @@ router.post(
       return sendError(res, 400, "Please describe your symptoms or question in at least 3 characters.");
     }
 
-    if (!checkRateLimit(req.user.id)) {
+    const limit = await enforceRateLimit(req, res, aiLimiter, { authenticated: true });
+    if (limit.limited) {
       return sendError(res, 429, "Too many assistant requests. Please wait a few minutes and try again.");
     }
 
