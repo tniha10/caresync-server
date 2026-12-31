@@ -18,12 +18,16 @@ function getJwks() {
   return jwks;
 }
 
-async function verifyToken(req, res, next) {
+async function authenticateRequest(req, res, { required = true } = {}) {
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : null;
 
   if (!token) {
-    return sendError(res, 401, "Please sign in to continue.");
+    if (required) {
+      sendError(res, 401, "Please sign in to continue.");
+      return false;
+    }
+    return true;
   }
 
   try {
@@ -31,18 +35,20 @@ async function verifyToken(req, res, next) {
     const { payload } = await jwtVerify(token, getJwks(), {
       issuer: base,
       audience: base,
-      algorithms: ["RS256", "RS512", "ES256", "ES512"],
+      algorithms: ["EdDSA", "RS256", "RS512", "ES256", "ES512"],
     });
 
     const userId = payload.sub || payload.id;
     const user = await User.findById(userId).lean();
 
     if (!user) {
-      return sendError(res, 401, "Your account could not be found.");
+      sendError(res, 401, "Your account could not be found.");
+      return false;
     }
 
     if (user.isBlocked) {
-      return sendError(res, 403, "Your account has been blocked. Please contact CareSync support.");
+      sendError(res, 403, "Your account has been blocked. Please contact CareSync support.");
+      return false;
     }
 
     const role = user.role || "user";
@@ -63,17 +69,30 @@ async function verifyToken(req, res, next) {
       const doctor = await Doctor.findOne({ userId: req.user.id }).lean();
       req.doctor = doctor || null;
       if (doctor && doctor.isSuspended) {
-        return sendError(res, 403, "Your operator account is suspended. Contact CareSync support.");
+        sendError(res, 403, "Your operator account is suspended. Contact CareSync support.");
+        return false;
       }
     }
 
-    return next();
+    return true;
   } catch (error) {
     if (error && error.code === "ERR_JWT_EXPIRED") {
-      return sendError(res, 401, "Your session has expired. Please sign in again.");
+      sendError(res, 401, "Your session has expired. Please sign in again.");
+      return false;
     }
-    return sendError(res, 401, "Your session is invalid. Please sign in again.");
+    sendError(res, 401, "Your session is invalid. Please sign in again.");
+    return false;
   }
+}
+
+async function verifyToken(req, res, next) {
+  const ok = await authenticateRequest(req, res, { required: true });
+  if (ok) return next();
+}
+
+async function optionalVerifyToken(req, res, next) {
+  const ok = await authenticateRequest(req, res, { required: false });
+  if (ok) return next();
 }
 
 function requireRole(...roles) {
@@ -95,4 +114,4 @@ function requireDoctorProfile(req, res, next) {
   return next();
 }
 
-module.exports = { verifyToken, requireRole, requireDoctorProfile };
+module.exports = { verifyToken, optionalVerifyToken, requireRole, requireDoctorProfile };
