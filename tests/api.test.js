@@ -28,6 +28,13 @@ require.cache[authPath] = {
       req.doctor = state.doctor;
       return next();
     },
+    optionalVerifyToken: (req, _res, next) => {
+      if (state.user) {
+        req.user = state.user;
+        req.doctor = state.doctor;
+      }
+      return next();
+    },
     requireRole: (...roles) => (req, res, next) =>
       roles.includes(req.user?.role)
         ? next()
@@ -267,10 +274,10 @@ test("Operator slot creation derives doctorId from session and rejects spoofed d
   state.doctor = null;
 });
 
-test("AI assistant honestly reports missing configuration instead of faking guidance", async () => {
+test("AI assistant honestly reports missing configuration and allows guest access", async () => {
   delete process.env.GEMINI_API_KEY;
   delete process.env.OPENAI_API_KEY;
-  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  state.user = null;
 
   const status = await request(app).get("/api/ai/status");
   assert.equal(status.body.configured, false);
@@ -279,11 +286,14 @@ test("AI assistant honestly reports missing configuration instead of faking guid
   assert.equal(res.status, 503);
   assert.match(res.body.message, /not configured/i);
   assert.match(res.body.disclaimer, /not a medical diagnosis/i);
-  state.user = null;
+
+  // When not configured, the API should still fail safely (no fake guidance).
+  const stillMissing = await request(app).post("/api/ai/chat").send({ message: "hi" });
+  assert.equal(stillMissing.status, 503);
 });
 
-test("Contact ticket validates input and stores support requests", async (t) => {
-  state.user = { id: "patient-1", role: "user", name: "Patient" };
+test("Contact ticket validates input and stores support requests for guests", async (t) => {
+  state.user = null;
   const invalid = await request(app)
     .post("/api/contact")
     .send({ name: "A", email: "bad-email", subject: "Help", message: "Hello" });
@@ -304,5 +314,309 @@ test("Contact ticket validates input and stores support requests", async (t) => 
   });
   assert.equal(valid.status, 201);
   assert.equal(valid.body.ticket.status, "open");
+});
+const Transaction = require("../src/models/Transaction");
+
+test("Patient cannot cancel another patient's appointment (ownership enforced)", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  stub(Appointment, "findOne", () => queryResult(null), t);
+
+  const res = await request(app)
+    .patch(`/api/appointments/me/${new mongoose.Types.ObjectId()}/cancel`)
+    .send({ reason: "No longer needed" });
+
+  assert.equal(res.status, 404);
   state.user = null;
+});
+
+test("Patient cancellation blocks in-progress appointments and handles unpaid pending cancellation", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const id = new mongoose.Types.ObjectId();
+
+  const inProgress = {
+    _id: id,
+    patientId: "patient-1",
+    doctorId: sampleDoctor._id,
+    status: "in-progress",
+    paymentStatus: "paid",
+  };
+  stub(Appointment, "findOne", () => queryResult(inProgress), t);
+  const blocked = await request(app).patch(`/api/appointments/me/${id}/cancel`).send({ reason: "x" });
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.message, /cannot be cancelled/i);
+  state.user = null;
+});
+
+test("Patient unpaid pending cancellation releases slot and cancels pending transactions", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const appointment = {
+    _id: new mongoose.Types.ObjectId(),
+    patientId: "patient-1",
+    doctorId: sampleDoctor._id,
+    slotId: new mongoose.Types.ObjectId(),
+    date: "2026-12-31",
+    startTime: "10:00",
+    endTime: "10:30",
+    mode: "Online",
+    fee: 45,
+    currency: "usd",
+    status: "pending",
+    paymentStatus: "unpaid",
+    save: async function () { return this; },
+    toObject() { return { ...this }; },
+  };
+
+  let slotReleased = false;
+  let txCancelled = false;
+  stub(Appointment, "findOne", () => queryResult(appointment), t);
+  stub(Slot, "updateOne", async () => { slotReleased = true; return { modifiedCount: 1 }; }, t);
+  stub(Transaction, "updateMany", async () => { txCancelled = true; return { modifiedCount: 1 }; }, t);
+  stub(Doctor, "find", () => queryResult([sampleDoctor]), t);
+
+  const res = await request(app)
+    .patch(`/api/appointments/me/${appointment._id}/cancel`)
+    .send({ reason: "Changed plans" });
+
+  assert.equal(res.status, 200);
+  assert.equal(appointment.status, "cancelled");
+  assert.equal(slotReleased, true);
+  assert.equal(txCancelled, true);
+  state.user = null;
+});
+
+test("Paid SSLCommerz appointment cannot be auto-refunded by patient cancellation", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const appointment = {
+    _id: new mongoose.Types.ObjectId(),
+    patientId: "patient-1",
+    doctorId: sampleDoctor._id,
+    slotId: new mongoose.Types.ObjectId(),
+    status: "confirmed",
+    paymentStatus: "paid",
+  };
+  stub(Appointment, "findOne", () => queryResult(appointment), t);
+  stub(Transaction, "findOne", () => ({
+    sort: () => queryResult({ _id: new mongoose.Types.ObjectId(), gateway: "sslcommerz", status: "paid" }),
+  }), t);
+
+  const res = await request(app)
+    .patch(`/api/appointments/me/${appointment._id}/cancel`)
+    .send({ reason: "Need to cancel" });
+
+  assert.equal(res.status, 409);
+  assert.match(res.body.message, /manual refund/i);
+  state.user = null;
+});
+
+test("Document upload validates type/size and rejects invalid payload", async () => {
+  state.user = { id: "doctor-user-1", role: "operator", name: "Dr. Sample" };
+  state.doctor = sampleDoctor;
+  process.env.IMGBB_API_KEY = "test-key";
+
+  const missing = await request(app).post("/api/uploads/document").send({});
+  assert.equal(missing.status, 400);
+  assert.match(missing.body.message, /PNG|JPG|WebP|PDF/i);
+
+  const bad = await request(app).post("/api/uploads/document").send({ document: "data:application/pdf;base64,AAAA" });
+  assert.equal(bad.status, 400);
+
+  delete process.env.IMGBB_API_KEY;
+  state.user = null;
+  state.doctor = null;
+});
+
+test("Protected upload endpoint rejects unauthenticated requests and wrong roles", async () => {
+  state.user = null;
+  const unauthenticated = await request(app).post("/api/uploads/document").send({ document: "data:image/png;base64,AAAA" });
+  assert.equal(unauthenticated.status, 401);
+
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const forbidden = await request(app).post("/api/uploads/document").send({ document: "data:image/png;base64,AAAA" });
+  assert.equal(forbidden.status, 403);
+  state.user = null;
+});
+const { confirmPaidAppointment } = require("../src/routes/payments");
+
+test("Payment confirmation only transitions non-cancelled, unpaid appointments", async (t) => {
+  const appointmentId = new mongoose.Types.ObjectId();
+  const patientId = "patient-1";
+  let paidTransaction = null;
+  let confirmedUpdate = null;
+
+  stub(Transaction, "findOneAndUpdate", async (filter, update) => {
+    paidTransaction = { filter, update };
+    return { _id: new mongoose.Types.ObjectId(), status: "paid" };
+  }, t);
+  stub(Appointment, "findOne", () => queryResult({ _id: appointmentId, patientId, fee: 45 }), t);
+  stub(Appointment, "findOneAndUpdate", async (filter, update) => {
+    confirmedUpdate = { filter, update };
+    return { _id: appointmentId, status: "confirmed", paymentStatus: "paid" };
+  }, t);
+  stub(Slot, "updateOne", async () => ({ modifiedCount: 1 }), t);
+
+  const result = await confirmPaidAppointment({
+    appointmentId,
+    patientId,
+    gateway: "stripe",
+    bookingReference: "CS-TEST-REF",
+    transactionId: "pi_test",
+    gatewaySessionId: "cs_test",
+    amount: 45,
+    currency: "usd",
+  });
+
+  assert.equal(result.confirmed, true);
+  assert.equal(paidTransaction.update.$set.status, "paid");
+  assert.equal(confirmedUpdate.update.$set.status, "confirmed");
+  assert.equal(confirmedUpdate.update.$set.paymentStatus, "paid");
+  assert.equal(confirmedUpdate.filter.paymentStatus.$ne, "paid");
+});
+
+test("Payment status transitions: cancelled appointments are not confirmed or payable", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const id = new mongoose.Types.ObjectId();
+  stub(Appointment, "findOne", () => queryResult({
+    _id: id,
+    patientId: "patient-1",
+    status: "cancelled",
+    paymentStatus: "unpaid",
+  }), t);
+  stub(Transaction, "findOneAndUpdate", async () => ({ status: "paid" }), t);
+  stub(Transaction, "updateOne", async () => ({ modifiedCount: 1 }), t);
+  stub(Appointment, "findOneAndUpdate", async () => null, t);
+
+  const init = await request(app).post("/api/payments/init").send({ appointmentId: String(id) });
+  assert.equal(init.status, 400);
+  assert.match(init.body.message, /cancelled/i);
+
+  const result = await confirmPaidAppointment({
+    appointmentId: id,
+    patientId: "patient-1",
+    gateway: "stripe",
+    bookingReference: "CS-CANCELLED",
+    transactionId: "pi_test",
+    amount: 45,
+    currency: "usd",
+  });
+  assert.equal(result.confirmed, false);
+
+  state.user = null;
+});
+
+test("Admin-only doctor verification and appointment cancellation enforce role authorization", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  const id = new mongoose.Types.ObjectId();
+  const forbidden = await request(app)
+    .patch(`/api/admin/doctors/${id}/verify`)
+    .send({ status: "approved" });
+  assert.equal(forbidden.status, 403);
+
+  const forbiddenCancel = await request(app)
+    .patch(`/api/admin/appointments/${id}/cancel`)
+    .send({});
+  assert.equal(forbiddenCancel.status, 403);
+
+  state.user = { id: "admin-1", role: "admin", name: "Admin" };
+  stub(Doctor, "findById", () => ({
+    save: async function () { return this; },
+  }), t);
+  const approved = await request(app)
+    .patch(`/api/admin/doctors/${id}/verify`)
+    .send({ status: "approved", note: "Verified" });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.doctor.verificationStatus, "approved");
+
+  state.user = null;
+});
+const Stripe = require("stripe");
+
+test("Paid Stripe cancellation performs real refund call before marking refunded", async (t) => {
+  state.user = { id: "patient-1", role: "user", name: "Patient" };
+  process.env.STRIPE_SECRET_KEY = "sk_test_mock_key";
+  const appointment = {
+    _id: new mongoose.Types.ObjectId(),
+    patientId: "patient-1",
+    doctorId: sampleDoctor._id,
+    slotId: new mongoose.Types.ObjectId(),
+    date: "2026-12-31",
+    startTime: "10:00",
+    endTime: "10:30",
+    mode: "Online",
+    fee: 45,
+    currency: "usd",
+    status: "confirmed",
+    paymentStatus: "paid",
+    save: async function () { return this; },
+    toObject() { return { ...this }; },
+  };
+
+  let refundCalled = false;
+  const refundsProto = Object.getPrototypeOf(new Stripe("sk_test_mock_key").refunds);
+  const originalRefundCreate = refundsProto.create;
+  refundsProto.create = async () => {
+    refundCalled = true;
+    return { id: "re_mock", status: "succeeded" };
+  };
+  t.after(() => {
+    refundsProto.create = originalRefundCreate;
+    delete process.env.STRIPE_SECRET_KEY;
+  });
+
+  const refundedTransaction = {
+    _id: new mongoose.Types.ObjectId(),
+    gateway: "stripe",
+    status: "paid",
+    transactionId: "pi_mock",
+    save: async function () { return this; },
+  };
+  stub(Transaction, "findOne", () => ({
+    sort: () => queryResult(refundedTransaction),
+  }), t);
+  stub(Appointment, "findOne", () => queryResult(appointment), t);
+  stub(Slot, "updateOne", async () => ({ modifiedCount: 1 }), t);
+  stub(Transaction, "updateMany", async () => ({ modifiedCount: 0 }), t);
+  stub(Doctor, "find", () => queryResult([sampleDoctor]), t);
+
+  const res = await request(app)
+    .patch(`/api/appointments/me/${appointment._id}/cancel`)
+    .send({ reason: "Cannot attend" });
+
+  assert.equal(res.status, 200, res.body.message);
+  assert.equal(refundCalled, true, "real Stripe refund call must be attempted");
+  assert.equal(refundedTransaction.status, "refunded");
+  assert.equal(appointment.paymentStatus, "refunded");
+  assert.equal(appointment.status, "cancelled");
+  state.user = null;
+});
+test("Guest AI assistant enforces rate limiting for abuse protection", async (t) => {
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-key";
+
+  const originalFetch = global.fetch;
+  global.fetch = async () => ({ ok: false, status: 400 });
+  stub(Doctor, "find", () => queryResult([]), t);
+  t.after(() => {
+    global.fetch = originalFetch;
+    delete process.env.GEMINI_API_KEY;
+  });
+
+  state.user = null;
+  const ip = "203.0.113.42";
+  let sawProviderError = false;
+  let sawRateLimit = false;
+  for (let i = 0; i < 21; i += 1) {
+    const res = await request(app)
+      .post("/api/ai/chat")
+      .set("X-Forwarded-For", ip)
+      .send({ message: "I have a mild headache" });
+    if (res.status === 502) sawProviderError = true;
+    if (res.status === 429) {
+      sawRateLimit = true;
+      assert.match(res.body.message, /too many assistant requests/i);
+      break;
+    }
+  }
+  assert.equal(sawProviderError, true, "guest requests should reach the rate-limited provider path");
+  assert.equal(sawRateLimit, true, "guest abuse must be rate limited with 429");
 });
