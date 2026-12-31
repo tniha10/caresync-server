@@ -13,9 +13,9 @@ function publicUser(user) {
   };
 }
 
-function publicDoctor(doctor, user = null) {
+function publicDoctor(doctor, user = null, { includeSensitive = false } = {}) {
   if (!doctor) return null;
-  return {
+  const base = {
     id: String(doctor._id || doctor.id),
     userId: doctor.userId,
     name: doctor.name || user?.name || "",
@@ -35,13 +35,22 @@ function publicDoctor(doctor, user = null) {
     verifiedAt: doctor.verifiedAt || null,
     isSuspended: Boolean(doctor.isSuspended),
     isSample: Boolean(doctor.isSample),
-    licenseNumber: doctor.licenseNumber,
-    licenseDocumentUrl: doctor.licenseDocumentUrl || "",
-    certificateUrls: doctor.certificateUrls || [],
-    verificationNote: doctor.verificationNote || "",
-    phone: doctor.phone || "",
     createdAt: doctor.createdAt || null,
   };
+
+  if (includeSensitive) {
+    return {
+      ...base,
+      licenseNumber: doctor.licenseNumber || "",
+      licenseDocumentUrl: doctor.licenseDocumentUrl || "",
+      certificateUrls: doctor.certificateUrls || [],
+      verificationNote: doctor.verificationNote || "",
+      phone: doctor.phone || "",
+      updatedAt: doctor.updatedAt || null,
+    };
+  }
+
+  return base;
 }
 
 module.exports = { publicUser, publicDoctor };

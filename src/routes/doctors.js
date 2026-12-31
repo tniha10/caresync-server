@@ -1,4 +1,4 @@
-const express = require("express");
+﻿const express = require("express");
 const Doctor = require("../models/Doctor");
 const User = require("../models/User");
 const { verifyToken, requireRole } = require("../middleware/auth");
@@ -24,6 +24,11 @@ const adminRouter = express.Router();
 const departmentsRouter = express.Router();
 
 const SAFE_URL = /^https?:\/\/[^\s]+$/i;
+const STORED_DOCUMENT_URL = /^\/api\/uploads\/documents\/[a-f0-9]{32}\.(?:pdf|png|jpg|webp)$/i;
+
+function isAllowedDocumentReference(value) {
+  return typeof value === "string" && (SAFE_URL.test(value) || STORED_DOCUMENT_URL.test(value));
+}
 
 function validateDoctorApplication(body, { partial = false } = {}) {
   const data = {};
@@ -58,8 +63,8 @@ function validateDoctorApplication(body, { partial = false } = {}) {
   }
 
   if (!partial || body.licenseDocumentUrl !== undefined) {
-    if (!nonEmptyString(body.licenseDocumentUrl, 1000) || !SAFE_URL.test(body.licenseDocumentUrl.trim())) {
-      return { error: "A valid medical license document URL is required." };
+    if (!nonEmptyString(body.licenseDocumentUrl, 1000) || !isAllowedDocumentReference(body.licenseDocumentUrl.trim())) {
+      return { error: "A valid medical license document is required (upload a PDF/image or provide a secure https URL)." };
     }
     data.licenseDocumentUrl = body.licenseDocumentUrl.trim();
   }
@@ -68,10 +73,10 @@ function validateDoctorApplication(body, { partial = false } = {}) {
     if (!Array.isArray(body.certificateUrls) || body.certificateUrls.length > 8) {
       return { error: "certificateUrls must be an array of up to 8 URLs." };
     }
-    if (!body.certificateUrls.every((url) => typeof url === "string" && SAFE_URL.test(url))) {
-      return { error: "All certificate URLs must be valid http(s) URLs." };
+    if (!body.certificateUrls.every((url) => typeof url === "string" && isAllowedDocumentReference(url.trim()))) {
+      return { error: "All certificate URLs must be valid secure https URLs or uploaded document references." };
     }
-    data.certificateUrls = body.certificateUrls;
+    data.certificateUrls = body.certificateUrls.map((url) => url.trim());
   }
 
   const optionalText = [
@@ -171,7 +176,7 @@ publicRouter.get(
 
     const totalPages = Math.ceil(total / limit);
     return res.json({
-      doctors: doctors.map((doctor) => publicDoctor(doctor)),
+      doctors: doctors.map((doctor) => publicDoctor(doctor, null, { includeSensitive: false })),
       pagination: {
         total,
         page,
@@ -210,7 +215,7 @@ publicRouter.get(
     if (!req.doctor) {
       return sendError(res, 404, "No doctor application found for this account.");
     }
-    return res.json({ doctor: publicDoctor(req.doctor) });
+    return res.json({ doctor: publicDoctor(req.doctor, null, { includeSensitive: true }) });
   })
 );
 
@@ -249,11 +254,11 @@ publicRouter.post(
         { $set: payload },
         { new: true, runValidators: true }
       );
-      return res.json({ doctor: publicDoctor(updated) });
+      return res.json({ doctor: publicDoctor(updated, null, { includeSensitive: true }) });
     }
 
     const doctor = await Doctor.create(payload);
-    return res.status(201).json({ doctor: publicDoctor(doctor) });
+    return res.status(201).json({ doctor: publicDoctor(doctor, null, { includeSensitive: true }) });
   })
 );
 
@@ -276,7 +281,7 @@ publicRouter.patch(
       { $set: data },
       { new: true, runValidators: true }
     );
-    return res.json({ doctor: publicDoctor(updated) });
+    return res.json({ doctor: publicDoctor(updated, null, { includeSensitive: true }) });
   })
 );
 
@@ -290,12 +295,13 @@ publicRouter.get(
       isSuspended: false,
     }).lean();
     if (!doctor) return sendError(res, 404, "Doctor not found.");
-    return res.json({ doctor: publicDoctor(doctor) });
+    return res.json({ doctor: publicDoctor(doctor, null, { includeSensitive: false }) });
   })
 );
 
 // ---------- Admin doctor verification & management ----------
 adminRouter.use(verifyToken, requireRole("admin"));
+const ADMIN_DOCTOR_VIEW = { includeSensitive: true };
 
 adminRouter.get("/", asyncHandler(async (req, res) => {
   const query = {};
@@ -303,14 +309,14 @@ adminRouter.get("/", asyncHandler(async (req, res) => {
     query.verificationStatus = req.query.status;
   }
   const doctors = await Doctor.find(query).sort({ createdAt: -1 }).lean();
-  return res.json({ doctors: doctors.map((doctor) => publicDoctor(doctor)) });
+  return res.json({ doctors: doctors.map((doctor) => publicDoctor(doctor, null, ADMIN_DOCTOR_VIEW)) });
 }));
 
 adminRouter.get("/:id", asyncHandler(async (req, res) => {
   if (!isValidObjectId(req.params.id)) return sendError(res, 400, "Invalid doctor ID.");
   const doctor = await Doctor.findById(req.params.id).lean();
   if (!doctor) return sendError(res, 404, "Doctor not found.");
-  return res.json({ doctor: publicDoctor(doctor) });
+  return res.json({ doctor: publicDoctor(doctor, null, ADMIN_DOCTOR_VIEW) });
 }));
 
 adminRouter.patch("/:id/verify", asyncHandler(async (req, res) => {
@@ -327,7 +333,7 @@ adminRouter.patch("/:id/verify", asyncHandler(async (req, res) => {
   doctor.isSuspended = false;
   await doctor.save();
 
-  return res.json({ doctor: publicDoctor(doctor) });
+  return res.json({ doctor: publicDoctor(doctor, null, ADMIN_DOCTOR_VIEW) });
 }));
 
 adminRouter.patch("/:id/suspend", asyncHandler(async (req, res) => {
@@ -341,7 +347,8 @@ adminRouter.patch("/:id/suspend", asyncHandler(async (req, res) => {
     { new: true, runValidators: true }
   );
   if (!doctor) return sendError(res, 404, "Doctor not found.");
-  return res.json({ doctor: publicDoctor(doctor) });
+  return res.json({ doctor: publicDoctor(doctor, null, ADMIN_DOCTOR_VIEW) });
 }));
 
 module.exports = { publicRouter, adminRouter, departmentsRouter };
+
